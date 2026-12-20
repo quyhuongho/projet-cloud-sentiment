@@ -1,0 +1,29 @@
+services:
+  api:
+    build: .
+    image: sentiment-api:optimized
+    ports:
+      - "8000:8000"
+    environment:
+      MODEL_VERSION: v1
+      DATABASE_URL: postgresql+psycopg://sentiment:${POSTGRES_PASSWORD}@db:5432/sentiment
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sentiment
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: sentiment
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sentiment", "-d", "sentiment"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:
