@@ -215,7 +215,56 @@ Elle n'arrive pas à joindre la base de données. Vérifiez `DATABASE_URL`, et q
 **Je suis bloqué depuis plus de 15 minutes.**
 Relisez le message d'erreur en entier, cherchez-le, demandez à une IA… puis demandez en cours.
 
-## 9. Petit glossaire
+
+## 9. Exécution avec Docker Compose
+
+### Prérequis
+
+- Docker Desktop
+- Docker Compose
+
+### 1. Configuration de l'environnement
+
+Créer le fichier `.env` à partir du fichier `.env.example` :
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Définir le mot de passe PostgreSQL dans le fichier `.env`.
+
+### 2. Construction et démarrage des services
+
+```bash
+docker compose up -d --build
+```
+
+### 3. Vérification de l'état des services
+
+```bash
+docker compose ps
+```
+
+### 4. Accès à l'application
+
+- Interface web : http://localhost:8000
+- Documentation API : http://localhost:8000/docs
+- État de santé : http://localhost:8000/health
+
+### 5. Arrêt des services
+
+```bash
+docker compose down
+```
+
+Les données PostgreSQL sont conservées dans le volume
+persistant `postgres-data`.
+
+Attention : la commande `docker compose down -v`
+supprime également le volume et les données associées.
+
+
+## 10. Petit glossaire
 
 | Mot | En deux lignes |
 |---|---|
@@ -230,3 +279,4 @@ Relisez le message d'erreur en entier, cherchez-le, demandez à une IA… puis d
 ---
 
 *Les modèles ont été entraînés sur le jeu de données [Allociné](https://huggingface.co/datasets/tblard/allocine) (avis de films en français). Le script d'entraînement est dans `training/`.*
+
