@@ -21,8 +21,8 @@ L'objectif du projet est de mettre cette application en production en utilisant 
 8. [Problèmes fréquents](#8-problèmes-fréquents)
 9. [Exécution avec Docker Compose](#9-exécution-avec-docker-compose)
 10. [Déploiement sur Kubernetes](#10-déploiement-sur-kubernetes)
-11. [Petit glossaire](#11-petit-glossaire)
-
+11. [Observabilité et supervision avec Grafana Cloud](#11-observabilité-et-supervision-avec-grafana-cloud)
+12. [Petit glossaire](#12-petit-glossaire)
 ---
 
 ## 1. Les 5 étapes du projet
@@ -72,7 +72,7 @@ flowchart LR
 | `compose.yaml` | La configuration des services Docker Compose |
 | `.github/workflows/ci.yml` | Le pipeline CI/CD |
 | `k8s/` | Les manifests Kubernetes |
-
+| `monitoring/` | La configuration de Grafana Alloy, du dashboard et des alertes |
 ## 4. Lancer l'application sur votre PC
 
 ### Prérequis
@@ -561,7 +561,285 @@ Attention : cette commande supprime toutes les ressources du namespace, y compri
 
 Pour recréer le déploiement, suivre les étapes précédentes à partir de la création du namespace.
 
-## 11. Petit glossaire
+
+## 11. Observabilité et supervision avec Grafana Cloud
+
+### Prérequis
+
+- Application déployée sur Kubernetes (voir section 10)
+- Helm
+- Compte Grafana Cloud avec une instance dans une région européenne
+
+Les commandes suivantes sont exécutées depuis la racine du projet avec PowerShell.
+
+### Architecture de la supervision
+
+```mermaid
+flowchart LR
+    A["Pods API - /metrics"] --> G["Grafana Alloy"]
+    K["Kubelet - cAdvisor"] --> G
+    G -->|"Remote Write - HTTPS"| P["Grafana Cloud - Prometheus"]
+    P --> D["Dashboard"]
+    P --> R["Règle d'alerte"]
+    R --> E["Notification par e-mail"]
+```
+
+Grafana Alloy collecte les métriques toutes les 15 secondes et les transmet à Grafana Cloud. Aucun serveur Prometheus ou Grafana supplémentaire n'est installé sur le cluster local.
+
+### 1. Configuration de Grafana Cloud
+
+Créer un compte sur https://grafana.com et sélectionner une région européenne.
+
+Utiliser l'offre gratuite de Grafana Cloud.
+
+Depuis le portail Grafana Cloud, accéder aux informations de l'instance Prometheus et récupérer :
+
+- L'URL Remote Write.
+- L'identifiant de l'instance Prometheus (Username / Instance ID).
+- Un Access Token disposant de la permission `metrics:write`.
+
+Ne jamais enregistrer le token dans Git.
+
+### 2. Création du namespace et du Secret
+
+```powershell
+kubectl create namespace monitoring
+```
+
+Saisir les informations de connexion à Grafana Cloud :
+
+```powershell
+$url = Read-Host "Prometheus Remote Write URL"
+$user = Read-Host "Prometheus Instance ID"
+$secureToken = Read-Host "Grafana Access Token" -AsSecureString
+$token = [System.Net.NetworkCredential]::new("", $secureToken).Password
+```
+
+Créer le Secret Kubernetes :
+
+```powershell
+kubectl create secret generic grafana-cloud -n monitoring `
+  --from-literal="url=$url" `
+  --from-literal="user=$user" `
+  --from-literal="token=$token"
+```
+
+Vérifier la création du Secret sans afficher les valeurs :
+
+```powershell
+kubectl describe secret grafana-cloud -n monitoring
+```
+
+Le Secret doit contenir trois clés : `url`, `user` et `token`.
+
+Supprimer les variables temporaires :
+
+```powershell
+Remove-Variable token, secureToken
+```
+
+### 3. Installation de Grafana Alloy
+
+Vérifier que Helm est installé :
+
+```powershell
+helm version
+```
+
+Ajouter le dépôt Helm de Grafana :
+
+```powershell
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo update
+```
+
+Installer Alloy :
+
+```powershell
+helm install alloy grafana/alloy -n monitoring -f monitoring/alloy-values.yaml
+```
+
+Vérifier le déploiement :
+
+```powershell
+kubectl get pods -n monitoring
+kubectl rollout status deployment/alloy -n monitoring
+```
+
+Alloy est déployé avec un seul replica afin d'éviter la collecte multiple des mêmes métriques.
+
+Le fichier `monitoring/alloy-values.yaml` définit :
+
+- La découverte automatique des pods API.
+- La collecte des métriques exposées sur `/metrics`.
+- La collecte des métriques CPU et mémoire via cAdvisor.
+- Les permissions RBAC nécessaires.
+- L'envoi des métriques vers Grafana Cloud.
+- La récupération des identifiants depuis le Secret Kubernetes.
+
+### 4. Vérification de la collecte des métriques
+
+Dans Grafana Cloud, ouvrir Explore et sélectionner la source de données Prometheus.
+
+Exécuter la requête suivante :
+
+```promql
+up{job="sentiment-api"}
+```
+
+Les deux pods API doivent retourner une valeur égale à 1.
+
+Effectuer plusieurs prédictions depuis l'interface web, puis vérifier la métrique suivante :
+
+```promql
+predictions_total
+```
+
+En cas de problème, consulter les logs d'Alloy :
+
+```powershell
+kubectl logs deployment/alloy -n monitoring
+```
+
+### 5. Importation du dashboard
+
+Dans Grafana Cloud, accéder à Dashboards, puis sélectionner l'option d'importation.
+
+Importer le fichier `monitoring/dashboard-sentiment.json` et sélectionner la source de données Prometheus de votre instance si nécessaire.
+
+Le dashboard « Supervision de l'API Sentiment » contient onze KPI répartis en trois catégories.
+
+| Catégorie | KPI |
+|---|---|
+| Technique | Latence p95 des prédictions |
+| Technique | Taux d'erreur |
+| Technique | Disponibilité de l'API |
+| Technique | Utilisation du CPU par pod |
+| Technique | Utilisation de la mémoire par pod |
+| Machine Learning | Confiance moyenne |
+| Machine Learning | Distribution de la confiance |
+| Machine Learning | Version du modèle utilisé |
+| Machine Learning | Répartition des prédictions par version |
+| Métier | Nombre de prédictions |
+| Métier | Proportion de prédictions positives |
+
+Effectuer plusieurs prédictions pour alimenter le dashboard.
+
+### 6. Vérification du changement de version du modèle
+
+Déployer temporairement le modèle v2 :
+
+```powershell
+kubectl set env deployment/api MODEL_VERSION=v2 -n sentiment
+kubectl rollout status deployment/api -n sentiment
+Invoke-RestMethod http://localhost:8000/health
+```
+
+Effectuer plusieurs prédictions en laissant le temps à Alloy de collecter les métriques.
+
+Vérifier la version du modèle et la répartition des prédictions par version dans le dashboard.
+
+Revenir à la version définie dans le ConfigMap (v1) :
+
+```powershell
+kubectl set env deployment/api MODEL_VERSION- -n sentiment
+kubectl rollout status deployment/api -n sentiment
+Invoke-RestMethod http://localhost:8000/health
+```
+
+### 7. Configuration de l'alerte
+
+Dans Grafana Cloud, accéder à Alerts & IRM.
+
+Créer un Contact point nommé `Sentiment API - Email` avec l'intégration Email et renseigner votre adresse e-mail.
+
+Envoyer une notification de test pour vérifier la configuration.
+
+Créer ensuite une règle d'alerte avec la requête PromQL suivante :
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le) (
+    rate(http_request_duration_seconds_bucket{route="/predict"}[5m])
+  )
+) * 1000
+```
+
+Utiliser le type de requête Instant et les paramètres suivants :
+
+| Paramètre | Valeur |
+|---|---|
+| Nom | Latence p95 élevée |
+| Condition | Is above 500 |
+| Folder | Sentiment API |
+| Evaluation group | sentiment-api |
+| Evaluation interval | 1m |
+| Pending period | 1m |
+| Keep firing for | 0s |
+| Contact point | Sentiment API - Email |
+
+Associer la règle d'alerte au panel « Latence p95 des prédictions » du dashboard.
+
+Le fichier `monitoring/alert-rules.yaml` contient la configuration exportée de cette règle au format File Provisioning.
+
+Ce fichier sert de référence pour recréer la règle dans Grafana Cloud. Les identifiants de la source de données et du dashboard peuvent varier selon l'instance utilisée.
+
+### 8. Simulation d'une latence élevée
+
+Ajouter une latence artificielle de 800 ms :
+
+```powershell
+kubectl set env deployment/api FAULT_LATENCY_MS=800 -n sentiment
+kubectl rollout status deployment/api -n sentiment
+```
+
+Envoyer des requêtes en continu :
+
+```powershell
+while ($true) {
+    Invoke-RestMethod -Uri "http://localhost:8000/predict" -Method Post -ContentType "application/json" -Body '{"text":"Ce film est vraiment magnifique"}' | Out-Null
+    Start-Sleep -Seconds 1
+}
+```
+
+Vérifier dans Grafana Cloud :
+
+- La latence p95 dépasse 500 ms.
+- L'alerte passe à l'état Pending (en attente).
+- Après une minute de dépassement continu du seuil, l'alerte passe à l'état Firing (déclenchée).
+- Une notification est reçue par e-mail.
+
+### 9. Retour à un fonctionnement normal
+
+Arrêter la boucle de requêtes avec `Ctrl+C`.
+
+Supprimer la latence artificielle pour revenir à la valeur définie dans le ConfigMap :
+
+```powershell
+kubectl set env deployment/api FAULT_LATENCY_MS- -n sentiment
+kubectl rollout status deployment/api -n sentiment
+```
+
+Relancer la boucle de requêtes et attendre que la latence p95 redescende sous le seuil de 500 ms.
+
+Vérifier que la règle retrouve l'état Normal et qu'une notification Resolved (résolue) est reçue par e-mail.
+
+Arrêter la boucle avec `Ctrl+C`.
+
+### 10. Suppression de la supervision locale
+
+```powershell
+helm uninstall alloy -n monitoring
+kubectl delete namespace monitoring
+```
+
+Ces commandes arrêtent la collecte des métriques et suppriment le Secret Kubernetes. Le dashboard et les règles d'alerte restent enregistrés dans Grafana Cloud.
+
+Pour recréer la supervision, suivre les étapes précédentes.
+
+
+## 12. Petit glossaire
 
 | Terme | Définition |
 |---|---|
@@ -583,7 +861,16 @@ Pour recréer le déploiement, suivre les étapes précédentes à partir de la 
 | Requests | Ressources demandées pour le placement d'un pod |
 | Limits | Limites de ressources d'un conteneur |
 | Métrique | Valeur mesurable permettant de suivre le fonctionnement du système |
-
+| Helm | Outil de gestion des applications Kubernetes |
+| Grafana Alloy | Agent de collecte et de transmission des métriques |
+| Prometheus | Système de collecte et de stockage de métriques |
+| PromQL | Langage de requête des métriques Prometheus |
+| KPI | Indicateur clé de performance |
+| Dashboard | Tableau de bord de visualisation des métriques |
+| Latence p95 | Temps de réponse sous lequel se situent environ 95 % des requêtes |
+| RBAC | Gestion des permissions d'accès aux ressources Kubernetes |
+| Remote Write | Mécanisme de transmission des métriques vers un serveur distant |
+| Contact point | Destination des notifications d'alerte |
 ---
 
 Les modèles ont été entraînés sur le jeu de données [Allociné](https://huggingface.co/datasets/tblard/allocine), composé d'avis de films en français. Le script d'entraînement est disponible dans le dossier `training/`.
