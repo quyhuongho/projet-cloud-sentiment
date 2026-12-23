@@ -23,7 +23,8 @@ L'objectif du projet est de mettre cette application en production en utilisant 
 10. [Déploiement sur Kubernetes](#10-déploiement-sur-kubernetes)
 11. [Observabilité et supervision avec Grafana Cloud](#11-observabilité-et-supervision-avec-grafana-cloud)
 12. [Déploiement Canary et rollback (bonus)](#12-déploiement-canary-et-rollback-bonus)
-13. [Petit glossaire](#13-petit-glossaire)
+13. [Scan de sécurité avec Trivy](#13-scan-de-sécurité-avec-trivy)
+14. [Petit glossaire](#14-petit-glossaire)
 ---
 
 ## 1. Les 5 étapes du projet
@@ -989,7 +990,101 @@ Les manifests Canary sont conservés dans un dossier séparé afin de ne pas mod
 
 ---
 
-## 13. Petit glossaire
+## 13. Scan de sécurité avec Trivy
+
+Trivy permet de détecter les vulnérabilités présentes dans
+les images Docker avant leur publication sur GHCR.
+
+### 1. Configuration du pipeline
+
+Le scan de sécurité est intégré dans le fichier
+`.github/workflows/ci.yml` avec Trivy 0.77.0.
+
+```mermaid
+flowchart LR
+    A[Lint et tests] --> B[Build Docker]
+    B --> C[Scan Trivy]
+    C --> D{Vulnérabilité critique ?}
+    D -->|Non| E[Publication GHCR]
+    D -->|Oui| F[Blocage du pipeline]
+```
+
+Deux contrôles sont effectués :
+
+| Étape | Objectif |
+|---|---|
+| Trivy vulnerability report | Afficher les vulnérabilités HIGH et CRITICAL |
+| Trivy security gate | Bloquer le pipeline en présence de vulnérabilités CRITICAL |
+
+La publication sur GHCR est effectuée uniquement lors
+d'un push et si tous les contrôles réussissent.
+
+### 2. Scan de sécurité en local
+
+Récupérer l'image Docker de Trivy :
+
+```powershell
+docker pull aquasec/trivy:0.77.0
+```
+
+Analyser les vulnérabilités HIGH et CRITICAL de l'image
+de l'application publiée sur GHCR :
+
+```powershell
+docker run --rm `
+  -v trivy-cache:/root/.cache/ `
+  aquasec/trivy:0.77.0 image `
+  --scanners vuln `
+  --severity HIGH,CRITICAL `
+  ghcr.io/quyhuongho/projet-cloud-sentiment:1.0.0
+```
+
+### 3. Vérification du mécanisme de blocage
+
+Utiliser une ancienne image Docker pour tester la détection
+des vulnérabilités critiques :
+
+```powershell
+docker run --rm `
+  -v trivy-cache:/root/.cache/ `
+  aquasec/trivy:0.77.0 image `
+  --image-src remote `
+  --scanners vuln `
+  --severity CRITICAL `
+  --exit-code 1 `
+  python:3.8-slim
+
+$LASTEXITCODE
+```
+
+| Code de sortie | Signification |
+|---|---|
+| 0 | Aucune vulnérabilité critique détectée |
+| 1 | Échec du contrôle de sécurité |
+
+Lors du test, Trivy a détecté neuf vulnérabilités critiques
+dans cette image.
+
+Le test a également été réalisé dans GitHub Actions sur
+une branche dédiée `test/trivy-block`, sans modifier
+l'image de l'application.
+
+### 4. Vérification du pipeline
+
+Dans l'onglet **Actions** du dépôt GitHub, vérifier que :
+
+- Le scan est exécuté après la construction de l'image.
+- La publication est bloquée si une vulnérabilité critique
+  est détectée.
+- L'image est publiée sur GHCR lors d'un push si tous
+  les contrôles réussissent.
+
+L'absence de vulnérabilités critiques ne signifie pas
+que l'image ne contient aucune vulnérabilité.
+
+---
+
+## 14. Petit glossaire
 
 | Terme | Définition |
 |---|---|
