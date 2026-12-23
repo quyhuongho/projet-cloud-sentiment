@@ -25,7 +25,8 @@ L'objectif du projet est de mettre cette application en production en utilisant 
 12. [Déploiement Canary et rollback (bonus)](#12-déploiement-canary-et-rollback-bonus)
 13. [Scan de sécurité avec Trivy](#13-scan-de-sécurité-avec-trivy)
 14. [Définition et suivi d'un SLO](#14-définition-et-suivi-dun-slo)
-15. [Petit glossaire](#15-petit-glossaire)
+15. [Autoscaling avec HPA](#15-autoscaling-avec-hpa)
+16. [Petit glossaire](#16-petit-glossaire)
 ---
 
 ## 1. Les 5 étapes du projet
@@ -1199,9 +1200,135 @@ Les résultats correspondent aux données disponibles pendant le test et non à 
 
 > Le SLO a été testé pendant la période d'essai de Grafana Cloud. Sa disponibilité après le passage à l'offre Free reste à vérifier.
 
+## 15. Autoscaling avec HPA
+
+Le Horizontal Pod Autoscaler (HPA) adapte automatiquement le nombre de pods de l'API en fonction de l'utilisation du CPU.
+
+### 1. Installation de Metrics Server
+
+```powershell
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+```
+
+Pour le cluster local Docker Desktop :
+
+```powershell
+$patch = '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+
+$patch | Set-Content -Encoding ascii "$env:TEMP\metrics-server-patch.json"
+
+kubectl patch deployment metrics-server -n kube-system --type=json --patch-file "$env:TEMP\metrics-server-patch.json"
+
+kubectl rollout status deployment/metrics-server -n kube-system --timeout=180s
+```
+
+L'option `--kubelet-insecure-tls` est utilisée uniquement pour l'environnement local.
+
+Vérification :
+
+```powershell
+kubectl top nodes
+kubectl top pods -n sentiment
+```
+
+### 2. Configuration du HPA
+
+Le fichier `k8s/hpa/60-api-hpa.yaml` définit les paramètres suivants :
+
+| Paramètre | Valeur |
+|---|---|
+| Deployment cible | api |
+| Nombre minimum de pods | 2 |
+| Nombre maximum de pods | 10 |
+| CPU request par pod | 100m |
+| Cible CPU | 70 % du CPU request |
+
+```powershell
+kubectl apply -f k8s/hpa/60-api-hpa.yaml
+kubectl get hpa -n sentiment
+```
+
+### 3. Validation sous charge
+
+Création d'un pod pour générer des requêtes en parallèle :
+
+```powershell
+kubectl run load-generator -n sentiment --image=curlimages/curl:8.12.1 --restart=Never --command -- sleep 3600
+
+kubectl wait --for=condition=Ready pod/load-generator -n sentiment --timeout=120s
+
+kubectl exec -it load-generator -n sentiment -- sh
+```
+
+Dans le pod :
+
+```sh
+for i in $(seq 1 10); do
+  while true; do
+    curl -s -o /dev/null \
+      -H 'Content-Type: application/json' \
+      -d '{"text":"Ce film est vraiment magnifique"}' \
+      http://api:8000/predict
+  done &
+done
+wait
+```
+
+Dans un autre terminal :
+
+```powershell
+kubectl get hpa -n sentiment -w
+```
+
+Vérification des pods :
+
+```powershell
+kubectl top pods -n sentiment
+kubectl get pods -n sentiment
+```
+
+### 4. Arrêt de la charge
+
+```powershell
+kubectl delete pod load-generator -n sentiment
+```
+
+Le HPA réduit automatiquement le nombre de pods après une période de stabilisation d'environ cinq minutes.
+
+```powershell
+kubectl get hpa -n sentiment
+kubectl get pods -n sentiment
+Invoke-RestMethod http://localhost:8000/health
+```
+
+### 5. Résultats
+
+| Situation | Utilisation CPU | Nombre de pods API |
+|---|---:|---:|
+| Fonctionnement normal | 5 % | 2 |
+| Début de la charge | 478 % | 2 |
+| Scale-up | 441 % | 4 |
+| Scale-up | 322 % | 8 |
+| Charge maximale observée à 10 pods | 269 % | 10 |
+| Après arrêt de la charge | 3 % | 2 |
+
+Le HPA augmente automatiquement le nombre de pods de 2 à 10 sous charge, puis revient à 2 pods après l'arrêt de la charge.
+
+La cible CPU reste dépassée lorsque le nombre maximal de pods est atteint.
+
+### 6. Désactivation du HPA
+
+Pour revenir à un déploiement avec un nombre fixe de pods :
+
+```powershell
+kubectl delete -f k8s/hpa/60-api-hpa.yaml
+kubectl scale deployment/api -n sentiment --replicas=2
+```
+
+Le HPA doit également être désactivé avant de réaliser le déploiement Canary, qui utilise deux Deployments distincts.
 
 
-## 15. Petit glossaire
+## 16. Petit glossaire
 
 | Terme | Définition |
 |---|---|
