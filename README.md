@@ -24,7 +24,8 @@ L'objectif du projet est de mettre cette application en production en utilisant 
 11. [Observabilité et supervision avec Grafana Cloud](#11-observabilité-et-supervision-avec-grafana-cloud)
 12. [Déploiement Canary et rollback (bonus)](#12-déploiement-canary-et-rollback-bonus)
 13. [Scan de sécurité avec Trivy](#13-scan-de-sécurité-avec-trivy)
-14. [Petit glossaire](#14-petit-glossaire)
+14. [Définition et suivi d'un SLO](#14-définition-et-suivi-dun-slo)
+15. [Petit glossaire](#15-petit-glossaire)
 ---
 
 ## 1. Les 5 étapes du projet
@@ -1084,7 +1085,123 @@ que l'image ne contient aucune vulnérabilité.
 
 ---
 
-## 14. Petit glossaire
+
+## 14. Définition et suivi d'un SLO
+
+### 1. Définition du SLO
+
+Le SLO porte sur les requêtes POST `/predict`.
+
+| Indicateur | Valeur |
+|---|---|
+| SLI | Pourcentage de requêtes HTTP 200 traitées en 500 ms maximum |
+| SLO | 99 % |
+| Fenêtre glissante | 30 jours |
+| Budget d'erreur | 1 % |
+
+Le label `status` a été ajouté à la métrique `http_request_duration_seconds` pour prendre en compte le statut HTTP et le temps de réponse.
+
+### 2. Configuration dans Grafana Cloud
+
+Dans **Alerts & IRM → SLO → Create SLO**, sélectionner la source de données Prometheus et le mode Ratio.
+
+**Success metric :**
+
+```promql
+http_request_duration_seconds_bucket{
+  route="/predict",
+  method="POST",
+  status="200",
+  le="0.5"
+}
+```
+
+**Total metric :**
+
+```promql
+http_request_duration_seconds_count{
+  route="/predict",
+  method="POST",
+  status!=""
+}
+```
+
+Laisser le champ Grouping vide pour agréger les métriques de tous les pods.
+
+Configurer les paramètres suivants :
+
+- Time window : 30 days
+- Target : 99 %
+- Name : Sentiment API - Predict SLO
+- Dashboard : Default SLO dashboard
+- Folder : Grafana SLO
+- SLO alert rules : désactivées
+
+Enregistrer le SLO avec **Save and view SLO**.
+
+### 3. Validation du SLO
+
+Générer des requêtes vers l'API depuis PowerShell :
+
+```powershell
+$body = @{
+    text = "Ce film est vraiment magnifique"
+} | ConvertTo-Json
+
+while ($true) {
+    Invoke-RestMethod `
+        -Uri "http://localhost:8000/predict" `
+        -Method Post `
+        -ContentType "application/json" `
+        -Body $body `
+        -DisableKeepAlive
+
+    Start-Sleep -Seconds 1
+}
+```
+
+En fonctionnement normal, le SLI atteint 100 % et le budget d'erreur reste intact.
+
+Simuler une latence de 800 ms depuis un autre terminal :
+
+```powershell
+kubectl set env deployment/api FAULT_LATENCY_MS=800 -n sentiment
+kubectl rollout status deployment/api -n sentiment
+```
+
+Observer la diminution du SLI, la consommation du budget d'erreur et l'augmentation du Burn Rate dans le dashboard SLO.
+
+### 4. Rétablissement du service
+
+Supprimer la latence simulée :
+
+```powershell
+kubectl set env deployment/api FAULT_LATENCY_MS- -n sentiment
+kubectl rollout status deployment/api -n sentiment
+kubectl get pods -n sentiment
+Invoke-RestMethod http://localhost:8000/health
+```
+
+### 5. Résultats
+
+| Indicateur | Normal | Dégradé | Rétabli |
+|---|---:|---:|---:|
+| SLI à court terme | 100 % | 0 % | 100 % |
+| SLI sur la fenêtre du SLO | 100 % | 77,9 % | 76,9 % |
+| Budget d'erreur restant | 100 % | -2109 % | -2206 % |
+| Burn Rate | 0 | 100 | 0 |
+
+Après le rétablissement, le SLI à court terme revient à 100 % et le Burn Rate revient à 0.
+
+Le SLI sur la fenêtre du SLO reste inférieur à l'objectif, car les requêtes non conformes sont toujours prises en compte dans la fenêtre glissante de 30 jours.
+
+Les résultats correspondent aux données disponibles pendant le test et non à une période complète de 30 jours.
+
+> Le SLO a été testé pendant la période d'essai de Grafana Cloud. Sa disponibilité après le passage à l'offre Free reste à vérifier.
+
+
+
+## 15. Petit glossaire
 
 | Terme | Définition |
 |---|---|

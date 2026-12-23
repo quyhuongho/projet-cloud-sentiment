@@ -56,7 +56,7 @@ async def record_metrics(request: Request, call_next):
         route = request.scope.get("route")
         path = route.path if route else "inconnue"
         if path != "/metrics":
-            HTTP_LATENCY.labels(request.method, path).observe(time.perf_counter() - start)
+            HTTP_LATENCY.labels(request.method, path, str(status)).observe(time.perf_counter() - start)
             HTTP_REQUESTS.labels(request.method, path, str(status)).inc()
 
 
