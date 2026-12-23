@@ -15,7 +15,7 @@ spec:
     spec:
       containers:
         - name: api
-          image: ghcr.io/quyhuongho/projet-cloud-sentiment:sha-6ebcd39
+          image: ghcr.io/quyhuongho/projet-cloud-sentiment:sha-bfdb984
           ports:
             - containerPort: 8000
           envFrom:
