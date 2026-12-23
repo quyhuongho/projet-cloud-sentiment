@@ -22,7 +22,8 @@ L'objectif du projet est de mettre cette application en production en utilisant 
 9. [Exécution avec Docker Compose](#9-exécution-avec-docker-compose)
 10. [Déploiement sur Kubernetes](#10-déploiement-sur-kubernetes)
 11. [Observabilité et supervision avec Grafana Cloud](#11-observabilité-et-supervision-avec-grafana-cloud)
-12. [Petit glossaire](#12-petit-glossaire)
+12. [Déploiement Canary et rollback (bonus)](#12-déploiement-canary-et-rollback-bonus)
+13. [Petit glossaire](#13-petit-glossaire)
 ---
 
 ## 1. Les 5 étapes du projet
@@ -72,6 +73,7 @@ flowchart LR
 | `compose.yaml` | La configuration des services Docker Compose |
 | `.github/workflows/ci.yml` | Le pipeline CI/CD |
 | `k8s/` | Les manifests Kubernetes |
+| `k8s/canary/` | Les manifests du déploiement Canary |
 | `monitoring/` | La configuration de Grafana Alloy, du dashboard et des alertes |
 ## 4. Lancer l'application sur votre PC
 
@@ -838,8 +840,156 @@ Ces commandes arrêtent la collecte des métriques et suppriment le Secret Kuber
 
 Pour recréer la supervision, suivre les étapes précédentes.
 
+## 12. Déploiement Canary et rollback (bonus)
 
-## 12. Petit glossaire
+### Prérequis
+
+- L'application est déployée sur Kubernetes (section 10).
+- La supervision avec Grafana Cloud est opérationnelle (section 11).
+- Les commandes de test sont exécutées sous Windows PowerShell.
+
+### Architecture du déploiement Canary
+
+Les deux Deployments utilisent la même image Docker, mais chargent des modèles différents grâce à la variable `MODEL_VERSION`.
+
+Le Service `api` distribue le trafic entre les pods portant le label `app: api`.
+
+```mermaid
+flowchart LR
+    U["Utilisateur"] --> S["Service api"]
+    S -->|"Environ 75 %"| V1["api-v1 : 3 pods"]
+    S -->|"Environ 25 %"| V2["api-v2 : 1 pod"]
+    V1 --> D["PostgreSQL"]
+    V2 --> D
+```
+
+### 1. Déploiement des deux versions
+
+Supprimer le Deployment initial pour éviter le chevauchement des sélecteurs.
+
+```powershell
+kubectl delete deployment api -n sentiment
+```
+
+Cette opération peut entraîner une courte interruption de l'API. PostgreSQL et son volume persistant sont conservés.
+
+Déployer les deux versions :
+
+```powershell
+kubectl apply -f k8s/canary/40-api-v1-deployment.yaml
+kubectl apply -f k8s/canary/42-api-v2-deployment.yaml
+
+kubectl rollout status deployment/api-v1 -n sentiment
+kubectl rollout status deployment/api-v2 -n sentiment
+
+kubectl get deployments -n sentiment
+kubectl get pods -n sentiment
+```
+
+Le Deployment `api-v1` doit disposer de trois pods et le Deployment `api-v2` d'un pod.
+
+### 2. Vérification de la répartition du trafic
+
+Envoyer 200 requêtes à l'API :
+
+```powershell
+$results = 1..200 | ForEach-Object {
+    Invoke-RestMethod -Uri "http://localhost:8000/predict" `
+        -Method Post `
+        -ContentType "application/json" `
+        -DisableKeepAlive `
+        -Body '{"text":"Ce film est vraiment magnifique"}'
+    Start-Sleep -Seconds 1
+}
+```
+
+Calculer la répartition des prédictions :
+
+```powershell
+$results | Group-Object model_version |
+    Select-Object Name, Count, @{
+        Name="Pourcentage"
+        Expression={"$([math]::Round($_.Count / $results.Count * 100, 2))%"}
+    }
+```
+
+La répartition attendue est d'environ 75 % pour v1 et 25 % pour v2. Elle peut varier selon les requêtes.
+
+### 3. Suivi des KPI dans Grafana
+
+Importer le dashboard actualisé depuis `monitoring/dashboard-sentiment.json` si nécessaire.
+
+Observer les indicateurs suivants :
+
+- Répartition des prédictions par version.
+- Confiance moyenne par version.
+
+La confiance moyenne par version est calculée avec la requête PromQL suivante :
+
+```promql
+100 * sum by (model_version) (rate(prediction_confidence_sum[5m]))
+/ sum by (model_version) (rate(prediction_confidence_count[5m]))
+```
+
+Une confiance plus élevée ne signifie pas nécessairement une meilleure précision du modèle.
+
+### 4. Rollback vers la version v1
+
+Réduire le nombre de réplicas de la version v2 à zéro :
+
+```powershell
+kubectl scale deployment api-v2 --replicas=0 -n sentiment
+kubectl get deployments -n sentiment
+kubectl get pods -n sentiment
+```
+
+Envoyer 100 nouvelles requêtes :
+
+```powershell
+$rollbackResults = 1..100 | ForEach-Object {
+    Invoke-RestMethod -Uri "http://localhost:8000/predict" `
+        -Method Post `
+        -ContentType "application/json" `
+        -DisableKeepAlive `
+        -Body '{"text":"Ce film est vraiment magnifique"}'
+    Start-Sleep -Seconds 1
+}
+
+$rollbackResults | Group-Object model_version |
+    Select-Object Name, Count
+```
+
+Toutes les nouvelles prédictions doivent être réalisées par v1.
+
+Vérifier également la répartition du trafic dans Grafana sur une période récente, après la disparition des anciennes prédictions v2 de la période sélectionnée.
+
+Pour réactiver le Canary :
+
+```powershell
+kubectl scale deployment api-v2 --replicas=1 -n sentiment
+kubectl rollout status deployment/api-v2 -n sentiment
+```
+
+### 5. Retour à l'architecture initiale
+
+Supprimer les deux Deployments Canary et restaurer le Deployment initial :
+
+```powershell
+kubectl delete deployment api-v1 api-v2 -n sentiment
+kubectl apply -f k8s/40-api-deployment.yaml
+kubectl rollout status deployment/api -n sentiment
+kubectl get deployments -n sentiment
+```
+
+L'API retrouve son architecture initiale avec deux pods utilisant le modèle v1. Le Service, PostgreSQL et les données persistantes sont conservés.
+
+Cette opération peut entraîner une courte interruption de l'API.
+
+Les manifests Canary sont conservés dans un dossier séparé afin de ne pas modifier le déploiement standard de l'application.
+
+---
+
+## 13. Petit glossaire
 
 | Terme | Définition |
 |---|---|
