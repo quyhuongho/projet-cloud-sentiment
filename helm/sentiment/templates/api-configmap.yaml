@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+  namespace: {{ .Release.Namespace }}
+data:
+  MODEL_VERSION: {{ .Values.api.config.modelVersion | quote }}
+  FAULT_ERROR_RATE: {{ .Values.api.config.faultErrorRate | quote }}
+  FAULT_LATENCY_MS: {{ .Values.api.config.faultLatencyMs | quote }}

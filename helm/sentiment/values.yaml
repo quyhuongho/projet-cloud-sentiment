@@ -1,0 +1,48 @@
+api:
+  replicaCount: 2
+
+  image:
+    repository: ghcr.io/quyhuongho/projet-cloud-sentiment
+    tag: sha-bfdb984
+
+  service:
+    type: LoadBalancer
+    port: 8000
+
+  config:
+    modelVersion: "v1"
+    faultErrorRate: "0"
+    faultLatencyMs: "0"
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+
+postgres:
+  image: postgres:16-alpine
+
+  service:
+    port: 5432
+
+  persistence:
+    size: 1Gi
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "64Mi"
+    limits:
+      cpu: "500m"
+      memory: "128Mi"
+
+existingSecret: postgres-secret
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70

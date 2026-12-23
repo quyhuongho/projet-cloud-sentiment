@@ -26,7 +26,8 @@ L'objectif du projet est de mettre cette application en production en utilisant 
 13. [Scan de sécurité avec Trivy](#13-scan-de-sécurité-avec-trivy)
 14. [Définition et suivi d'un SLO](#14-définition-et-suivi-dun-slo)
 15. [Autoscaling avec HPA](#15-autoscaling-avec-hpa)
-16. [Petit glossaire](#16-petit-glossaire)
+16. [Déploiement avec Helm](#16-déploiement-avec-helm)
+17. [Petit glossaire](#17-petit-glossaire)
 ---
 
 ## 1. Les 5 étapes du projet
@@ -1327,8 +1328,217 @@ kubectl scale deployment/api -n sentiment --replicas=2
 
 Le HPA doit également être désactivé avant de réaliser le déploiement Canary, qui utilise deux Deployments distincts.
 
+## 16. Déploiement avec Helm
 
-## 16. Petit glossaire
+Le Chart Helm permet de simplifier le déploiement, la configuration et la mise à jour de l'application sur Kubernetes.
+
+### 1. Structure du Chart
+
+Le Chart est disponible dans le dossier `helm/sentiment/`.
+
+```text
+helm/sentiment/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── api-configmap.yaml
+    ├── api-deployment.yaml
+    ├── api-hpa.yaml
+    ├── api-service.yaml
+    ├── postgres-deployment.yaml
+    ├── postgres-pvc.yaml
+    └── postgres-service.yaml
+```
+
+Les principaux paramètres sont regroupés dans `values.yaml`.
+
+| Paramètre | Valeur par défaut |
+|---|---|
+| Nombre de pods API | 2 |
+| Image API | ghcr.io/quyhuongho/projet-cloud-sentiment:sha-bfdb984 |
+| Version du modèle | v1 |
+| Type de Service API | LoadBalancer |
+| Stockage PostgreSQL | 1Gi |
+| Secret existant | postgres-secret |
+| HPA | Désactivé |
+
+Le HPA peut être activé si Metrics Server est disponible dans le cluster.
+
+### 2. Validation du Chart
+
+```powershell
+helm lint ./helm/sentiment
+helm template sentiment ./helm/sentiment --namespace sentiment-helm
+```
+
+Vérification des manifestes avec le HPA activé :
+
+```powershell
+helm template sentiment ./helm/sentiment --namespace sentiment-helm --set autoscaling.enabled=true
+```
+
+### 3. Préparation du namespace et du Secret
+
+Le déploiement Helm est testé dans un namespace séparé afin de conserver le déploiement principal.
+
+```powershell
+kubectl create namespace sentiment-helm
+```
+
+Saisie du mot de passe PostgreSQL :
+
+```powershell
+$securePassword = Read-Host "PostgreSQL password" -AsSecureString
+$password = [System.Net.NetworkCredential]::new("", $securePassword).Password
+```
+
+Pour ce test local, utiliser un mot de passe fort composé de lettres et de chiffres afin d'éviter les problèmes d'encodage dans l'URL de connexion.
+
+```powershell
+kubectl create secret generic postgres-secret -n sentiment-helm `
+  --from-literal="POSTGRES_USER=sentiment" `
+  --from-literal="POSTGRES_PASSWORD=$password" `
+  --from-literal="POSTGRES_DB=sentiment" `
+  --from-literal="DATABASE_URL=postgresql+psycopg://sentiment:${password}@postgres:5432/sentiment"
+
+Remove-Variable password, securePassword
+```
+
+Le Secret est créé en dehors du Chart afin de ne pas stocker les identifiants dans le dépôt Git.
+
+### 4. Installation avec Helm
+
+```powershell
+helm install sentiment ./helm/sentiment `
+  --namespace sentiment-helm `
+  --set api.service.type=ClusterIP `
+  --wait --timeout 300s
+```
+
+Le Service ClusterIP permet d'éviter un conflit avec le déploiement principal accessible sur le port 8000.
+
+Vérification du déploiement :
+
+```powershell
+helm list -n sentiment-helm
+kubectl get pods -n sentiment-helm
+kubectl get svc -n sentiment-helm
+kubectl get pvc -n sentiment-helm
+```
+
+### 5. Validation fonctionnelle
+
+Dans un premier terminal :
+
+```powershell
+kubectl port-forward svc/api 8001:8000 -n sentiment-helm
+```
+
+Dans un second terminal :
+
+```powershell
+Invoke-RestMethod http://localhost:8001/health
+
+Invoke-RestMethod `
+  -Uri http://localhost:8001/predict `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body '{"text":"Ce film est vraiment magnifique"}' | Format-Table
+```
+
+L'application est également accessible à l'adresse http://localhost:8001.
+
+### 6. Mise à jour avec Helm Upgrade
+
+Passage du modèle v1 au modèle v2 :
+
+```powershell
+helm upgrade sentiment ./helm/sentiment `
+  --namespace sentiment-helm `
+  --reuse-values `
+  --set api.config.modelVersion=v2 `
+  --wait --timeout 300s
+```
+
+```powershell
+helm history sentiment -n sentiment-helm
+kubectl get pods -n sentiment-helm
+```
+
+Une annotation `checksum/config` dans le Deployment permet de déclencher le renouvellement des pods lorsque la ConfigMap est modifiée.
+
+Après la mise à jour, arrêter le port-forward précédent avec `Ctrl+C` et le relancer.
+
+```powershell
+kubectl port-forward svc/api 8001:8000 -n sentiment-helm
+```
+
+Dans un autre terminal :
+
+```powershell
+Invoke-RestMethod http://localhost:8001/health | Format-Table
+
+Invoke-RestMethod `
+  -Uri http://localhost:8001/predict `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body '{"text":"Ce film est vraiment magnifique"}' | Format-Table
+```
+
+### 7. Retour à la configuration initiale
+
+```powershell
+helm rollback sentiment 1 -n sentiment-helm --wait --timeout 300s
+helm history sentiment -n sentiment-helm
+```
+
+Relancer le port-forward après le remplacement des pods, puis vérifier le retour au modèle v1.
+
+```powershell
+Invoke-RestMethod http://localhost:8001/health
+```
+
+### 8. Résultats
+
+| Révision | Opération | Modèle | Résultat |
+|---|---|---|---|
+| 1 | Helm Install | v1 | Succès |
+| 2 | Helm Upgrade | v2 | Succès |
+| 3 | Helm Rollback | v1 | Succès |
+
+Le Chart permet de déployer, de mettre à jour et de restaurer la configuration de l'application sans modifier directement les manifestes Kubernetes.
+
+### 9. Problèmes rencontrés
+
+| Problème | Cause | Résolution |
+|---|---|---|
+| Redémarrage des conteneurs API au démarrage | PostgreSQL n'était pas encore disponible | Redémarrage automatique des conteneurs par Kubernetes |
+| Erreur de connexion après Helm Upgrade | Le port-forward précédent était associé à un ancien pod | Arrêt et relance du port-forward |
+
+### 10. Nettoyage de l'environnement de test
+
+Arrêter le port-forward avec `Ctrl+C`.
+
+```powershell
+helm uninstall sentiment -n sentiment-helm
+kubectl delete namespace sentiment-helm
+```
+
+Attention : ces commandes suppriment également le stockage et les données PostgreSQL de l'environnement de test.
+
+Vérification du déploiement principal :
+
+```powershell
+kubectl get pods -n sentiment
+kubectl get hpa -n sentiment
+Invoke-RestMethod http://localhost:8000/health
+```
+
+Le déploiement principal reste opérationnel après la suppression de l'environnement de test.
+
+---
+
+## 17. Petit glossaire
 
 | Terme | Définition |
 |---|---|
